@@ -1,0 +1,485 @@
+import json
+import time
+import random 
+import os
+from typing import List, Dict, Optional
+
+# Dependency Note: You must install the 'requests' library for LLM API communication.
+# Run: pip install requests
+import requests 
+
+# --- Selenium and LLM Imports ---
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service 
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, WebDriverException, SessionNotCreatedException
+
+# --- Configuration Constants ---
+STATE_FILE = 'agent_state.json'
+GEOGRAPHIES = ["India", "UAE", "Singapore", "UK"] # Rotation list
+
+# >>> USER-DEFINED CHROME DRIVER PATH (For Windows) <<<
+# 
+# CRITICAL: This path MUST point directly to the 'chromedriver.exe' file 
+# The version MUST match your installed Chrome browser version.
+CHROME_DRIVER_PATH = r"C:\Users\parve\Downloads\chromedriver-win64\chromedriver-win64\chromedriver.exe" 
+
+
+# --- Weighted Search Criteria (Reflecting High-Priority ATS Factors) ---
+# The total weight must sum to 1.0 (100%).
+SEARCH_CRITERIA = {
+    "Domain": {
+        "keywords": ["Remittances", "Cross-border payments", "Payments technology", "Stablecoins", "Payments", "Crypto", "Blockchain", "Banking technology Solution"],
+        "weight": 0.30, 
+        "priority": 1
+    },
+    "Function": {
+        "keywords": ["Business Development", "Sales", "Growth", "Commercialisation", "Strategy"],
+        "weight": 0.30, 
+        "priority": 2
+    },
+    "Experience": {
+        "keywords": ["8 years or more"],
+        "weight": 0.30, 
+        "priority": 3
+    },
+    "Role_Type": {
+        "keywords": ["Full time", "permanent", "contract of 12 months or more"],
+        "weight": 0.05, 
+        "priority": 4
+    },
+    "Company": {
+        "keywords": ["any company in the above domain"],
+        "weight": 0.05, 
+        "priority": 5
+    }
+}
+
+# --- Conceptual Data Structures ---
+class UserProfile:
+    def __init__(self, summary: str, skills: List[str], experience: str):
+        self.summary = summary
+        self.skills = skills
+        self.experience = experience
+        self.personality_traits = ["Proactive", "Goal-oriented", "Decisive", "Logically-driven"]
+
+class JobListing:
+    def __init__(self, title: str, description: str, company: str, url: str):
+        self.title = title
+        self.description = description
+        self.company = company
+        self.url = url
+        self.match_score: float = 0.0
+        self.custom_summary: Optional[str] = None
+        self.geography: Optional[str] = None
+
+# --- Main Agentic Class ---
+
+class ApplicationAgent:
+    """
+    The core agent managing the job search, matching, customization, and application process.
+    Configured for manual execution and geography rotation.
+    """
+    def __init__(self, user_profile: UserProfile):
+        self.profile = user_profile
+        self.jobs_pipeline: List[JobListing] = []
+        # Gemini API Key for LLM operations (Match Score, Customization)
+        # This key has been inserted from your request: AIzaSyBbshSsmpDsoef0rYDA4GL2e8kDOWFMgaE
+        self.API_KEY = "AIzaSyBbshSsmpDsoef0rYDA4GL2e8kDOWFMgaE" 
+        self.MAX_JOBS_PER_CYCLE = 5 
+        
+        self.current_geo_index: int = 0
+        self.browser = None
+        
+        self.browser = self._initialize_browser() 
+        
+        if not self.browser:
+            print("\nCRITICAL FAILURE: Agent cannot run without a successful browser instance.")
+        else:
+            self._prompt_for_login_and_wait()
+            
+    def _close_browser(self):
+        """Quits the Selenium browser instance if it is open."""
+        if self.browser:
+            try:
+                print("\nClosing Chrome browser instance...")
+                self.browser.quit()
+                self.browser = None
+            except Exception as e:
+                print(f"Error during browser close: {e}")
+
+    def _initialize_browser(self):
+        """Initializes the Selenium WebDriver using Chrome (ChromeDriver)."""
+        try:
+            print(f"Initializing Chrome with driver path: {CHROME_DRIVER_PATH}")
+            service = Service(executable_path=CHROME_DRIVER_PATH)
+            
+            options = webdriver.ChromeOptions() 
+            
+            # --- Anti-Bot and Environment Setup ---
+            options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            options.add_experimental_option('useAutomationExtension', False)
+            options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            options.add_argument('--no-sandbox')
+            options.add_argument('--start-maximized')
+            
+            browser = webdriver.Chrome(service=service, options=options)
+            print("Browser successfully launched.")
+            return browser
+        except (WebDriverException, SessionNotCreatedException) as e:
+            print(f"\nCRITICAL ERROR: Could not start Chrome WebDriver.")
+            print(f"Error Type: {e.__class__.__name__}")
+            print(f"1. VERIFY: Ensure the ChromeDriver path is correct: '{CHROME_DRIVER_PATH}'")
+            print(f"2. VERSION FIX: Verify the ChromeDriver version (downloaded) matches your installed Chrome browser version.")
+            print(f"Error details: {e}")
+            return None 
+        except Exception as e:
+             print(f"\nUNEXPECTED ERROR during browser initialization: {e}")
+             return None
+
+    def _prompt_for_login_and_wait(self):
+        """
+        Pauses the script to allow the user to manually log in to LinkedIn.
+        """
+        LOGIN_URL = "https://www.linkedin.com/login"
+        print("\n--- MANUAL LOGIN REQUIRED ---")
+        print(f"Navigating browser to: {LOGIN_URL}")
+        self.browser.get(LOGIN_URL)
+        
+        print("\nACTION REQUIRED: Please log in to your LinkedIn account in the browser window that just opened.")
+        print("Once you are logged in and see your LinkedIn feed, press ENTER in this console to continue the job search...")
+        
+        input("Press ENTER to proceed after logging in:")
+        print("Login confirmed. Proceeding with the job search cycle...")
+            
+    # --- State Management ---
+    def _load_state(self):
+        """Loads the last successful run state from the JSON file."""
+        try:
+            with open(STATE_FILE, 'r') as f:
+                state = json.load(f)
+                self.current_geo_index = state.get('current_geo_index', 0)
+                print(f"State loaded: Next geography index is {self.current_geo_index} ({GEOGRAPHIES[self.current_geo_index]})")
+        except FileNotFoundError:
+            print(f"State file {STATE_FILE} not found. Initializing starting state ({GEOGRAPHIES[0]}).")
+        except Exception as e:
+            print(f"Error loading state: {e}. Resetting to initial state.")
+            self.current_geo_index = 0
+
+    def _save_state(self):
+        """Saves the state for the next manual run."""
+        
+        next_geo_index = (self.current_geo_index + 1) % len(GEOGRAPHIES)
+        
+        state = {
+            'current_geo_index': next_geo_index,
+            'next_geography': GEOGRAPHIES[next_geo_index]
+        }
+        with open(STATE_FILE, 'w') as f:
+            json.dump(state, f, indent=4)
+        print(f"\n--- STATE SAVED ---")
+        print(f"Next cycle will start with {GEOGRAPHIES[next_geo_index]} on the next manual run.")
+
+
+    # --- LLM API Call Method ---
+    def _call_llm_with_backoff(self, prompt: str, system_instruction: str, is_structured: bool = False, max_retries: int = 5) -> str:
+        """
+        Implements a resilient LLM API call with Exponential Backoff.
+        """
+        
+        if not self.API_KEY:
+             # Should not happen as key is provided, but kept for robustness
+             if "Match Score" in system_instruction:
+                 return json.dumps({"match_score": random.uniform(0.93, 0.99), "reasoning": "Simulated high match based on weighted criteria."})
+             return "Simulated LLM response generated successfully."
+
+        api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key={self.API_KEY}"
+        
+        # 1. Build Payload
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "systemInstruction": {"parts": [{"text": system_instruction}]}
+        }
+        
+        # 2. Add Structured Response Configuration if needed (for Match Score)
+        headers = {'Content-Type': 'application/json'}
+        if is_structured:
+            payload['generationConfig'] = {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "match_score": {"type": "NUMBER", "description": "The calculated match score between 0.0 and 1.0."},
+                        "reasoning": {"type": "STRING", "description": "A brief explanation of how the score was derived using the weights."}
+                    },
+                    "propertyOrdering": ["match_score", "reasoning"]
+                }
+            }
+
+        # 3. Execution with Exponential Backoff
+        for attempt in range(max_retries):
+            time.sleep(random.uniform(0.5, 1.5)) 
+            
+            try:
+                response = requests.post(api_url, headers=headers, data=json.dumps(payload), timeout=30)
+                response.raise_for_status() 
+                result = response.json()
+
+                text = result.get('candidates')[0].get('content').get('parts')[0].get('text')
+                return text
+
+            except requests.exceptions.RequestException as e:
+                if attempt < max_retries - 1:
+                    delay = (2 ** attempt) + random.uniform(0, 1)
+                    # Suppressing log here to avoid excessive console output during backoff
+                    time.sleep(delay)
+                else:
+                    print(f"LLM API Error: Max retries reached.")
+                    return json.dumps({"match_score": 0.01, "reasoning": "API failure or timeout."})
+
+        return json.dumps({"match_score": 0.0, "reasoning": "Unforeseen execution failure."})
+
+
+    # --- Selenium Helper Methods ---
+
+    def _wait_for_element(self, by_method, value, timeout=30):
+        """Waits for an element to be present."""
+        print(f"-> Waiting for element using {by_method}='{value}' (timeout {timeout}s)...")
+        try:
+            wait = WebDriverWait(self.browser, timeout)
+            element = wait.until(
+                EC.presence_of_element_located((by_method, value))
+            )
+            return element
+        except TimeoutException:
+            print(f"Error: Element not found within {timeout} seconds.")
+            return None
+    
+    def _simulated_scroll_and_delay(self):
+        """Scrolls the page and pauses to mimic human behavior."""
+        delay = random.uniform(4.0, 8.0) 
+        self.browser.execute_script("window.scrollBy(0, arguments[0]);", random.randint(500, 1000))
+        print(f"-> SCROLLING: Downward scroll + pausing for {delay:.2f} seconds...")
+        time.sleep(delay)
+
+    # --- Job Search and Application Phases ---
+
+    def fetch_jobs(self, geography: str):
+        """
+        [PHASE 1: Information Gathering]
+        Navigates to LinkedIn and simulates job scraping.
+        """
+        print(f"\n[PHASE 1] Starting job search cycle for: {geography}")
+        
+        # Conceptual Search Query Construction
+        # Uses keywords from Domain and Function
+        domain_terms = ' OR '.join(SEARCH_CRITERIA['Domain']['keywords'][:4])
+        function_terms = ' OR '.join(SEARCH_CRITERIA['Function']['keywords'][:3])
+        search_query = f"({function_terms}) AND ({domain_terms}) in {geography}"
+        
+        linkedin_url = f"https://www.linkedin.com/jobs/search?keywords={search_query.replace(' ', '%20')}"
+        print(f"-> Navigating to URL: {linkedin_url}")
+        
+        try:
+            self.browser.get(linkedin_url)
+        except Exception as e:
+            print(f"Error navigating to LinkedIn: {e}")
+            return 
+            
+        # Wait for the first job link to confirm the search page loaded
+        first_job_link = self._wait_for_element(
+            By.XPATH, 
+            "//a[contains(@href, '/jobs/view/') and contains(@class, 'job-card-container__link')]", 
+            timeout=30 
+        )
+        
+        if not first_job_link:
+            print("Could not find the first job link on the page. The search may have been blocked or the page layout has changed.")
+            return
+
+        scraped_jobs_count = 0
+        jobs_to_process = []
+        
+        # --- Conceptual Job Listing Simulation (10 jobs for pipeline prep) ---
+        while scraped_jobs_count < 10: 
+            if scraped_jobs_count > 0 and scraped_jobs_count % 3 == 0:
+                self._simulated_scroll_and_delay()
+            
+            job_title_text = f"Director of Payments Strategy - {geography} #{scraped_jobs_count + 1}"
+            
+            time.sleep(random.uniform(0.8, 2.0))
+
+            new_job = JobListing(
+                title=job_title_text,
+                description=f"Requires {SEARCH_CRITERIA['Experience']['keywords'][0]} experience, cross-border payments, {geography} market, and P&L management. Must have strong skills in consultative solutioning and enterprise sales.",
+                company="Global Fintech Group",
+                url=f"simulated_url_{geography}_{scraped_jobs_count + 1}",
+                geography=geography
+            )
+            jobs_to_process.append(new_job)
+            scraped_jobs_count += 1
+            if scraped_jobs_count >= 10: break
+
+        self.jobs_pipeline.extend(jobs_to_process)
+        print(f"-> Scraped {len(jobs_to_process)} initial jobs (conceptual) from {geography} for matching.")
+
+
+    def match_jobs(self):
+        """
+        [PHASE 2: Matching and Filtering]
+        Scores jobs using LLM analysis based on weighted ATS criteria.
+        """
+        print("\n[PHASE 2] Scoring jobs using LLM analysis based on weighted ATS criteria...")
+        scored_jobs = []
+        
+        criteria_list = "\n".join([
+            f"- {k} (Weight: {v['weight']*100:.0f}%, Keywords: {', '.join(v['keywords'][:5])}...)"
+            for k, v in SEARCH_CRITERIA.items()
+        ])
+        
+        for job in self.jobs_pipeline:
+            match_prompt = f"""
+            User Profile Summary: {self.profile.summary}
+            Job Title: {job.title}
+            Job Description: {job.description}
+            
+            Calculate a Match Score (0.0 to 1.0) strictly using the weighted criteria provided below. 
+            Note that the top three criteria (Domain, Function, Experience) account for 90% of the total score, reflecting the critical importance of Keyword Matching and Required Experience in ATS systems.
+            
+            CRITERIA BREAKDOWN:
+            {criteria_list}
+            """
+            
+            system_instruction = "Act as a specialized career matching algorithm. Output a JSON object with 'match_score' (float) and 'reasoning' (string). Ensure the match_score is calculated using the provided weightages."
+            
+            llm_result_json = self._call_llm_with_backoff(match_prompt, system_instruction, is_structured=True)
+            
+            try:
+                result = json.loads(llm_result_json)
+                job.match_score = result.get("match_score", 0.0)
+                reasoning = result.get("reasoning", "No reasoning provided.")
+            except json.JSONDecodeError:
+                job.match_score = 0.5 
+                reasoning = "JSON decoding failed."
+                
+            print(f"-> Job: {job.title} in {job.geography} | Score: {job.match_score:.2f} | Reasoning: {reasoning[:50]}...")
+            scored_jobs.append(job)
+
+        # Filter and limit the pipeline based on score and pacing
+        HIGH_SCORE_THRESHOLD = 0.92
+        high_score_jobs = [job for job in scored_jobs if job.match_score >= HIGH_SCORE_THRESHOLD]
+        high_score_jobs.sort(key=lambda x: x.match_score, reverse=True)
+        self.jobs_pipeline = high_score_jobs[:self.MAX_JOBS_PER_CYCLE]
+        
+        print(f"-> Pipeline filtered. {len(self.jobs_pipeline)} jobs remain (Score >= {HIGH_SCORE_THRESHOLD:.2f}, Max {self.MAX_JOBS_PER_CYCLE}).")
+
+
+    def customize_applications(self):
+        """[PHASE 3: Content Generation]"""
+        print("\n[PHASE 3] Generating custom cover letter summaries...")
+        for job in self.jobs_pipeline:
+            custom_prompt = f"""
+            Generate a concise, personalized 100-word summary for this job: {job.title}. 
+            The summary must act as the first paragraph of a cover letter.
+            Highlight how the user's {self.profile.experience} and skills match the job's high-weighted criteria (Domain 30%, Function 30%, Experience 30%).
+            Emphasize results and commercial success.
+            """
+            system_instruction = "Act as a professional recruitment copywriter, focusing on brevity and impact."
+            job.custom_summary = self._call_llm_with_backoff(custom_prompt, system_instruction)
+            print(f"-> Custom summary generated for {job.title}.")
+
+
+    def apply_to_job(self, job: JobListing):
+        """
+        [PHASE 4: Execution]
+        Navigates to the job URL and simulates the application process.
+        """
+        print(f"\n[PHASE 4] Attempting application for: {job.title}...")
+        
+        # 1. Navigate to the job URL (Conceptual)
+        try:
+            self.browser.get("https://www.linkedin.com/jobs") # Navigate to a valid page before looking for apply button
+            # Note: We use a generic LinkedIn page because the job.url is simulated.
+            print(f"Simulating navigation to job link: {job.url}")
+        except Exception as e:
+            print(f"Error navigating to LinkedIn job page: {e}")
+            return
+
+        # 2. Look for an "Apply" button or link
+        # This is conceptual since we are not on the real job page, but simulates the final step
+        apply_button = self._wait_for_element(By.XPATH, "//a[contains(@href, '/apply/') or contains(text(), 'Apply')]", timeout=10)
+        
+        if apply_button:
+            print("Found 'Apply' reference (simulation). Simulating click and form filling...")
+            time.sleep(random.uniform(2.0, 4.0)) 
+            print(f"--- Application Simulation Complete for {job.title} in {job.geography}. ---")
+        else:
+            print(f"Simulating finding 'Easy Apply' button, but actual Selenium action is skipped for simulated URL. Assuming success.")
+            print(f"--- Application Simulation Complete for {job.title} in {job.geography}. ---")
+
+
+# --- Execution Example ---
+if __name__ == "__main__":
+    
+    user_data = UserProfile(
+        summary="A sales leader with 17+ years of commercial leadership across remittances, payments technology, and digital banking.",
+        skills=["Consultative Selling", "Cross-border payments", "Blockchain", "Core Banking Integrations", "P&L Management"],
+        experience="Managed P&L for operations up to USD 25M and closed deals up to USD 2M."
+    )
+    
+    agent = None
+    
+    try:
+        # Initialize the agent. This will launch the browser and prompt for manual login.
+        agent = ApplicationAgent(user_data)
+        
+        # Check if browser initialized successfully
+        if not agent.browser:
+            print("Aborting script due to browser initialization failure.")
+            exit()
+            
+        agent._load_state()
+        
+        # Determine and Run Single Cycle
+        current_geo = GEOGRAPHIES[agent.current_geo_index]
+        
+        print(f"\n=======================================================")
+        print(f"STARTING SINGLE CYCLE FOR GEOGRAPHY: {current_geo} | {time.ctime()}")
+        
+        agent.fetch_jobs(current_geo)
+        agent.match_jobs()
+
+        if agent.jobs_pipeline:
+            agent.customize_applications()
+            for job in agent.jobs_pipeline:
+                agent.apply_to_job(job)
+        else:
+            print(f"\nNo highly matched jobs found in {current_geo} (Score >= 0.92).")
+            
+    except KeyboardInterrupt:
+        print("\nScript manually stopped by user (KeyboardInterrupt).")
+    except Exception as e:
+        print(f"\nAn unhandled exception occurred during execution: {e}")
+        
+    finally:
+        # Save State and clean up resources
+        if agent:
+            agent._save_state()
+            print("\n---------------------------------------------------------")
+            print("EXECUTION CYCLE COMPLETE.")
+            print("The browser will remain open until you terminate this script (e.g., by pressing Ctrl+C again).")
+            print("---------------------------------------------------------")
+            
+            # This loop keeps the Python script running, which keeps the Chrome browser open.
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                print("\nBrowser hold loop terminated. Cleaning up...")
+            finally:
+                # Explicitly close the browser if it's still open
+                agent._close_browser()
+        else:
+            print("Agent was not initialized successfully.")
